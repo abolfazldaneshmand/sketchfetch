@@ -17,6 +17,10 @@ No headless browser. No API key. Just Go + a tiny WASM decryptor.
 - Descrambles `pk`-protected textures, flips DirectX normal maps
 - Auto-refreshes the 40-char decrypt key if Sketchfab changes it
 
+## Download
+
+Prebuilt binaries (Linux amd64, Windows amd64, macOS arm64) are on the [Releases](https://github.com/abolfazldaneshmand/sketchfetch/releases) page.
+
 ## Build
 
 ```bash
