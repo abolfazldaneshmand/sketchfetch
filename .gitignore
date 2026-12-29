@@ -1,0 +1,7 @@
+sketchfetch
+*.exe
+*.glb
+output/
+manifest.json
+*.log
+.DS_Store
