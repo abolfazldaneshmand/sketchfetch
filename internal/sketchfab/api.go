@@ -231,48 +231,89 @@ func FetchViewerData(uid string) (*ViewerData, error) {
 	}, nil
 }
 
-// StaticKey scrapes the current 40-hex decrypt key from the viewer bundles.
-func StaticKey(embedHTML string) string {
+// StaticKeyCandidates returns every plausible 40-hex decrypt key scraped from
+// the live viewer bundles, most likely first. Sketchfab rotates this key and
+// occasionally changes how the bundle exports it, so callers should try each
+// candidate until one decrypts the payload rather than trusting a single regex.
+func StaticKeyCandidates(embedHTML string) []string {
 	reScript := regexp.MustCompile(`<script[^>]+src="([^"]+)"`)
 	matches := reScript.FindAllStringSubmatch(embedHTML, -1)
-	seen := map[string]bool{}
-	var urls []string
+	seenURL := map[string]bool{}
+	type jsFile struct {
+		url string
+		js  string
+	}
+	var files []jsFile
 	for _, m := range matches {
 		u := html.UnescapeString(m[1])
-		if !seen[u] {
-			seen[u] = true
-			urls = append(urls, u)
+		if seenURL[u] {
+			continue
 		}
+		seenURL[u] = true
+		js, err := fetchText(u)
+		if err != nil || len(js) < 200 {
+			continue
+		}
+		files = append(files, jsFile{u, js})
+	}
+	var out []string
+	seenKey := map[string]bool{}
+	add := func(k string) {
+		k = strings.ToLower(strings.TrimSpace(k))
+		re := regexp.MustCompile(`^[0-9a-f]{40}$`)
+		if !re.MatchString(k) || seenKey[k] {
+			return
+		}
+		seenKey[k] = true
+		out = append(out, k)
 	}
 	patterns := []*regexp.Regexp{
 		regexp.MustCompile(`exports\.k:\(\)=>\w+\};const\s+\w+="([0-9a-f]{40})`),
 		regexp.MustCompile(`\{k:\(\)=>\w+\}[^;]*;\s*const\s+\w+="([0-9a-f]{40})`),
 		regexp.MustCompile(`const\s+\w+\s*=\s*"([0-9a-f]{40})`),
+		regexp.MustCompile(`(?:exports|module\.exports|t\.exports)\s*=\s*"([0-9a-f]{40})(?:\\n)?"`),
 	}
-	for _, u := range urls {
-		js, err := fetchText(u)
-		if err != nil || len(js) < 200 {
+	// Pass 1: explicit export patterns in every bundle.
+	for _, f := range files {
+		for _, pat := range patterns {
+			if m := pat.FindStringSubmatch(f.js); m != nil {
+				add(m[1])
+			}
+		}
+	}
+	// Pass 2: unique quoted 40-hex constant in small bundles.
+	reHex := regexp.MustCompile(`["'` + "`" + `]([0-9a-f]{40})(?:\\n)?["'` + "`" + `]`)
+	for _, f := range files {
+		if len(f.js) >= 250000 {
 			continue
 		}
-		for _, pat := range patterns {
-			if m := pat.FindStringSubmatch(js); m != nil {
-				return strings.ToLower(m[1])
-			}
+		hexes := map[string]bool{}
+		for _, hm := range reHex.FindAllStringSubmatch(f.js, -1) {
+			hexes[strings.ToLower(hm[1])] = true
 		}
-		if len(js) < 250000 {
-			hexes := map[string]bool{}
-			reHex := regexp.MustCompile(`"([0-9a-f]{40})"`)
-			for _, hm := range reHex.FindAllStringSubmatch(js, -1) {
-				hexes[strings.ToLower(hm[1])] = true
-			}
-			if len(hexes) == 1 {
-				for k := range hexes {
-					return k
-				}
+		if len(hexes) == 1 {
+			for k := range hexes {
+				add(k)
 			}
 		}
 	}
-	return DefaultStaticKey
+	// Pass 3: unique quoted 40-hex constant even in larger bundles.
+	for _, f := range files {
+		if len(f.js) < 250000 {
+			continue
+		}
+		hexes := map[string]bool{}
+		for _, hm := range reHex.FindAllStringSubmatch(f.js, -1) {
+			hexes[strings.ToLower(hm[1])] = true
+		}
+		if len(hexes) == 1 {
+			for k := range hexes {
+				add(k)
+			}
+		}
+	}
+	add(DefaultStaticKey)
+	return out
 }
 
 // DiterB returns the per-model decryption token.

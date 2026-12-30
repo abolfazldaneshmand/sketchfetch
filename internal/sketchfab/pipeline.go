@@ -70,8 +70,8 @@ func DownloadModel(input string, opts Options) (*Result, error) {
 	}
 	osgURL, modelURL, wireURL := vd.BinzURLs()
 	logf("fetching decrypt key…")
-	key := StaticKey(vd.EmbedHTML)
-	logf("key: %s…", key[:8])
+	candidates := StaticKeyCandidates(vd.EmbedHTML)
+	logf("candidate keys: %d", len(candidates))
 	diterB := vd.DiterB()
 
 	logf("downloading scene payload…")
@@ -79,10 +79,24 @@ func DownloadModel(input string, opts Options) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("scene payload: %w", err)
 	}
-	osgJSON, err := DecryptBinz(encOsg, diterB, key)
-	if err != nil {
-		return nil, fmt.Errorf("decrypt scene: %w", err)
+	var key string
+	var osgJSON []byte
+	for _, cand := range candidates {
+		out, derr := DecryptBinz(encOsg, diterB, cand)
+		if derr != nil {
+			continue
+		}
+		if !json.Valid(out) {
+			continue
+		}
+		key = cand
+		osgJSON = out
+		break
 	}
+	if osgJSON == nil {
+		return nil, fmt.Errorf("decrypt scene failed for all %d candidate key(s)", len(candidates))
+	}
+	logf("key: %s…", key[:8])
 	var doc map[string]any
 	if err := json.Unmarshal(osgJSON, &doc); err != nil {
 		return nil, fmt.Errorf("parse osgjs: %w", err)

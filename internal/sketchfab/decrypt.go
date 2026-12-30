@@ -34,7 +34,7 @@ const (
 
 // DefaultStaticKey is the current Sketchfab viewer key. It moves when Sketchfab
 // rotates it; the live value is scraped from the viewer bundle on every run.
-const DefaultStaticKey = "d8f82bb21de520a7138f28a171f77e3eaf79a248"
+const DefaultStaticKey = "d53f47a98719cf79e0273d000bdf1bc24b54e279"
 
 var (
 	wasmOnce     sync.Once
