@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"pengu/internal/sketchfab"
@@ -200,6 +201,93 @@ func runInteractive(quiet bool, outDir string) int {
 	return run(input, opts, quiet)
 }
 
+func readBatchList(path string) ([]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var out []string
+	seen := map[string]bool{}
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key := strings.ToLower(line)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, line)
+	}
+	return out, sc.Err()
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n-1] + "…"
+}
+
+func runBatch(list []string, opts sketchfab.Options, quiet bool, jobs int) int {
+	if jobs < 1 {
+		jobs = 1
+	}
+	type item struct {
+		input string
+		res   *sketchfab.Result
+		err   error
+	}
+	results := make([]item, len(list))
+	sem := make(chan struct{}, jobs)
+	var wg sync.WaitGroup
+	start := time.Now()
+	for i, in := range list {
+		wg.Add(1)
+		go func(i int, in string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			o := opts
+			if o.OutDir != "" {
+				uid := sketchfab.ExtractUID(in)
+				if uid == "" {
+					uid = fmt.Sprintf("%02d", i+1)
+				}
+				o.OutDir = filepath.Join(opts.OutDir, uid)
+			}
+			if quiet {
+				o.Logf = nil
+			} else {
+				o.Logf = func(format string, args ...any) {
+					fmt.Fprintf(os.Stderr, "  [%d/%d] %s\n", i+1, len(list), fmt.Sprintf(format, args...))
+				}
+			}
+			res, err := sketchfab.DownloadModel(in, o)
+			results[i] = item{input: in, res: res, err: err}
+		}(i, in)
+	}
+	wg.Wait()
+	ok := 0
+	fmt.Println()
+	for i, r := range results {
+		if r.err != nil {
+			fmt.Printf("  %2d. %-64s FAILED: %v\n", i+1, truncate(r.input, 64), r.err)
+		} else {
+			ok++
+			fmt.Printf("  %2d. %-64s OK  %s (%d bytes)\n", i+1, truncate(r.input, 64), r.res.GLBPath, r.res.Bytes)
+		}
+	}
+	fmt.Printf("\n  batch: %d/%d succeeded in %s\n", ok, len(list), time.Since(start).Round(time.Second))
+	if ok != len(list) {
+		return 1
+	}
+	return 0
+}
+
 func main() {
 	outDir := flag.String("o", "", "output directory (default: ./<model name>)")
 	noTextures := flag.Bool("no-textures", false, "skip texture download (mesh only GLB)")
@@ -207,13 +295,29 @@ func main() {
 	saveTextures := flag.Bool("save-textures", false, "also save every texture as a separate file under <out>/textures")
 	maxEdge := flag.Int("max-edge", 0, "maximum texture edge (0 = original, 2048 or 4096)")
 	quiet := flag.Bool("q", false, "suppress progress output")
+	batchFile := flag.String("batch", "", "file with one URL/model id per line (parallel batch mode)")
+	jobs := flag.Int("jobs", 4, "number of parallel downloads in -batch mode")
+	cacheDir := flag.String("cache", "default", "HTTP cache directory (\"off\" disables)")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: sketchfetch [flags] <sketchfab-url-or-model-id>\n\nRun without arguments for the interactive terminal mode.\n\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 
-	if flag.NArg() < 1 {
+	cd := *cacheDir
+	if cd == "default" {
+		if d, cerr := os.UserCacheDir(); cerr == nil {
+			cd = filepath.Join(d, "sketchfetch")
+		} else {
+			cd = ""
+		}
+	}
+	if cd == "off" || cd == "none" {
+		cd = ""
+	}
+	sketchfab.SetCacheDir(cd)
+
+	if flag.NArg() < 1 && *batchFile == "" {
 		os.Exit(runInteractive(*quiet, *outDir))
 	}
 	opts := sketchfab.Options{
@@ -222,6 +326,18 @@ func main() {
 		KeepRaw:        *keepRaw,
 		SaveTextures:   *saveTextures,
 		MaxTextureEdge: *maxEdge,
+	}
+	if *batchFile != "" {
+		list, berr := readBatchList(*batchFile)
+		if berr != nil {
+			fmt.Fprintf(os.Stderr, "batch: %v\n", berr)
+			os.Exit(1)
+		}
+		if len(list) == 0 {
+			fmt.Fprintln(os.Stderr, "batch: no URLs in list")
+			os.Exit(1)
+		}
+		os.Exit(runBatch(list, opts, *quiet, *jobs))
 	}
 	os.Exit(run(flag.Arg(0), opts, *quiet))
 }

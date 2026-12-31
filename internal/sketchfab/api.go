@@ -135,6 +135,9 @@ func doRequest(method, u string, headers map[string]string) ([]byte, int, error)
 }
 
 func fetchText(u string) (string, error) {
+	if b, ok := cacheGet(u); ok {
+		return string(b), nil
+	}
 	b, code, err := doRequest(http.MethodGet, u, map[string]string{
 		"Accept":  "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
 		"Referer": "https://sketchfab.com/",
@@ -145,10 +148,14 @@ func fetchText(u string) (string, error) {
 	if code < 200 || code >= 300 {
 		return "", fmt.Errorf("HTTP %d for %s", code, u)
 	}
+	cachePut(u, b)
 	return string(b), nil
 }
 
 func fetchBytes(u string) ([]byte, error) {
+	if b, ok := cacheGet(u); ok {
+		return b, nil
+	}
 	b, code, err := doRequest(http.MethodGet, u, map[string]string{
 		"Referer": "https://sketchfab.com/",
 		"Accept":  "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
@@ -159,6 +166,7 @@ func fetchBytes(u string) ([]byte, error) {
 	if code < 200 || code >= 300 {
 		return nil, fmt.Errorf("HTTP %d for %s", code, u)
 	}
+	cachePut(u, b)
 	return b, nil
 }
 
@@ -341,6 +349,9 @@ func DownloadBytes(u string) ([]byte, error) {
 	if _, err := url.Parse(u); err != nil {
 		return nil, err
 	}
+	if b, ok := cacheGet(u); ok {
+		return b, nil
+	}
 	var out []byte
 	var lastErr error
 	for attempt := 0; attempt < 6; attempt++ {
@@ -362,6 +373,7 @@ func DownloadBytes(u string) ([]byte, error) {
 		}
 		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && len(out) > 0 {
 			resp.Body.Close()
+			cachePut(u, out)
 			return out, nil
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -394,6 +406,7 @@ func DownloadBytes(u string) ([]byte, error) {
 		}
 		resp.Body.Close()
 		if readErr == nil {
+			cachePut(u, out)
 			return out, nil
 		}
 		lastErr = readErr

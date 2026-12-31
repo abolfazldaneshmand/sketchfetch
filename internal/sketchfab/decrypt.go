@@ -46,6 +46,8 @@ var (
 	activeState  *decryptState
 )
 
+var decryptMu sync.Mutex
+
 type wasmAbort struct{ msg string }
 
 type decryptState struct {
@@ -65,6 +67,8 @@ func initWasm(ctx context.Context) error {
 
 // DecryptBinz decrypts one Sketchfab .binz payload.
 func DecryptBinz(enc []byte, diterB string, staticKey string) ([]byte, error) {
+	decryptMu.Lock()
+	defer decryptMu.Unlock()
 	ctx := context.Background()
 	if err := initWasm(ctx); err != nil {
 		return nil, fmt.Errorf("wasm init: %w", err)

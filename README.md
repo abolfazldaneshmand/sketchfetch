@@ -56,6 +56,27 @@ Accepts a full model URL, an embed URL, or a bare 32-char model UID.
 | `-save-textures` | Dump every texture to `textures/` |
 | `-max-edge <n>` | Max texture edge: `0` (original), `2048`, `4096` |
 | `-q` | Quiet mode |
+| `-batch <file>` | File with one URL / model id per line (parallel batch mode) |
+| `-jobs <n>` | Number of parallel downloads in batch mode (default 4) |
+| `-cache <dir>` | HTTP cache directory (default: user cache dir; `off` disables) |
+
+## Batch mode
+
+```
+sketchfetch -batch urls.txt -jobs 4 -o ./models
+```
+
+One URL or 32-char model id per line (`#` comments and blank lines ignored,
+duplicates skipped). Each model is written to `<o>/<model uid>/`, and a summary
+table is printed at the end.
+
+HTTP responses (embed page, `.binz` payloads, textures) are cached on disk so a
+re-run or an interrupted batch doesn't download everything again:
+
+```
+sketchfetch -batch urls.txt -cache ~/.cache/sketchfetch
+sketchfetch -cache off <url>      # disable the cache
+```
 
 ## Notes
 
