@@ -91,12 +91,23 @@ type TextureSet struct {
 }
 
 // ViewerData is everything scraped from the public embed page.
+type AnimationInfo struct {
+	UID       string  `json:"uid"`
+	Name      string  `json:"name"`
+	URL       string  `json:"url"`
+	Size      int     `json:"size"`
+	Duration  float64 `json:"duration"`
+	IsLoop    bool    `json:"isLoop"`
+	IsEnabled bool    `json:"isEnabled"`
+}
+
 type ViewerData struct {
-	UID       string
-	Info      *ModelInfo
-	Textures  []TextureSet
-	EmbedHTML string
-	Prefetch  map[string]json.RawMessage
+	UID        string
+	Info       *ModelInfo
+	Textures   []TextureSet
+	Animations []AnimationInfo
+	EmbedHTML  string
+	Prefetch   map[string]json.RawMessage
 }
 
 // ExtractUID pulls the 32-hex model id out of a URL or bare id.
@@ -230,12 +241,31 @@ func FetchViewerData(uid string) (*ViewerData, error) {
 			textures = wrap.Results
 		}
 	}
+	animRaw, aok := prefetch[modelKey+"/animations?optimized=1"]
+	if !aok {
+		body, code, aerr := doRequest(http.MethodGet,
+			"https://sketchfab.com/i/models/"+uid+"/animations?optimized=1",
+			map[string]string{"Referer": embedURL, "Accept": "application/json"})
+		if aerr == nil && code >= 200 && code < 300 {
+			animRaw = body
+		}
+	}
+	var animations []AnimationInfo
+	if len(animRaw) > 0 {
+		var wrap struct {
+			Results []AnimationInfo `json:"results"`
+		}
+		if json.Unmarshal(animRaw, &wrap) == nil {
+			animations = wrap.Results
+		}
+	}
 	return &ViewerData{
-		UID:       uid,
-		Info:      &info,
-		Textures:  textures,
-		EmbedHTML: embed,
-		Prefetch:  prefetch,
+		UID:        uid,
+		Info:       &info,
+		Textures:   textures,
+		Animations: animations,
+		EmbedHTML:  embed,
+		Prefetch:   prefetch,
 	}, nil
 }
 

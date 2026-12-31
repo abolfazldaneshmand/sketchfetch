@@ -14,6 +14,7 @@ No headless browser. No API key. Just Go + a tiny WASM decryptor.
 - Decrypts `file.binz` / `model_file.binz` with Sketchfab's in-viewer WASM
 - Parses proprietary osgjs geometry (varint/fancode, spherical normals, delta indices)
 - Writes glTF 2.0 with PBR materials and embedded textures
+- Exports skeletal rigs, skin weights, inverse bind matrices and animation clips (skinned + transform animations)
 - Descrambles `pk`-protected textures, flips DirectX normal maps
 - Auto-refreshes the 40-char decrypt key if Sketchfab changes it
 
@@ -81,7 +82,7 @@ sketchfetch -cache off <url>      # disable the cache
 ## Notes
 
 - Public models using the modern `.binz` format only.
-- Animated/skinned/static meshes: only static geometry + PBR materials + textures are exported; skeletons, animations, and morph targets are not.
+- Skinned meshes and skeletal/object transform animations are exported as glTF skins and animation clips. Morph-target-only animations are not yet exported.
 - Textures with no valid `pk` (e.g. non-power-of-two uploads) are embedded as-is.
 
 ## License

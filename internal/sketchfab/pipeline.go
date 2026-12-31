@@ -1,9 +1,12 @@
 package sketchfab
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,15 +23,16 @@ type Options struct {
 }
 
 type Result struct {
-	UID          string
-	Name         string
-	GLBPath      string
-	OutDir       string
-	MeshCount    int
-	SkippedCount int
-	ImageCount   int
-	TextureCount int
-	Bytes        int
+	UID            string
+	Name           string
+	GLBPath        string
+	OutDir         string
+	MeshCount      int
+	SkippedCount   int
+	ImageCount     int
+	TextureCount   int
+	AnimationCount int
+	Bytes          int
 }
 
 func sanitizeName(s string) string {
@@ -122,6 +126,32 @@ func DownloadModel(input string, opts Options) (*Result, error) {
 		}
 	}
 
+	// Download animation keyframe payloads (gzip-compressed BinaryFrames).
+	animBins := map[string][]byte{}
+	if len(vd.Animations) > 0 {
+		logf("downloading %d animation(s)…", len(vd.Animations))
+		for _, ai := range vd.Animations {
+			if ai.URL == "" {
+				continue
+			}
+			ab, aerr := DownloadBytes(ai.URL)
+			if aerr != nil {
+				logf("animation download warning (%s): %v", ai.Name, aerr)
+				continue
+			}
+			if len(ab) >= 2 && ab[0] == 0x1f && ab[1] == 0x8b {
+				zr, zerr := gzip.NewReader(bytes.NewReader(ab))
+				if zerr == nil {
+					if raw, rerr := io.ReadAll(zr); rerr == nil {
+						ab = raw
+					}
+					_ = zr.Close()
+				}
+			}
+			animBins[strings.ToLower(ai.UID)] = ab
+		}
+	}
+
 	vm := ParseViewerMaterials(vd.Info)
 	logf("viewer materials: %d", len(vm))
 
@@ -182,14 +212,22 @@ func DownloadModel(input string, opts Options) (*Result, error) {
 	}
 
 	axis, axisNode := axisRotationFor(doc)
-	geoms, err := CollectGeometries(doc, polyBin, wireBin, axis, axisNode)
+	sd, err := CollectSceneData(doc, polyBin, wireBin, axis, axisNode)
 	if err != nil {
 		return nil, err
 	}
+	geoms := sd.Geometries
 	logf("geometries: %d", len(geoms))
+	if len(sd.Skeletons) > 0 {
+		logf("skeletons: %d", len(sd.Skeletons))
+	}
+	clips := ParseAnimations(sd.Doc, animBins)
+	if len(clips) > 0 {
+		logf("animation clips: %d", len(clips))
+	}
 
 	mats := buildResolvedMaterials(geoms, vm, textures)
-	glb, stats, err := BuildGLB(geoms, mats, textures)
+	glb, stats, err := BuildGLBScene(geoms, mats, textures, sd.Skeletons, sd.Poses, clips)
 	if err != nil {
 		return nil, err
 	}
@@ -240,6 +278,7 @@ func DownloadModel(input string, opts Options) (*Result, error) {
 		"skipped":      stats["skipped"],
 		"images":       stats["images"],
 		"materials":    stats["materials"],
+		"animations":   stats["animations"],
 		"textures":     texNames,
 		"raw_saved":    opts.KeepRaw,
 	}
@@ -262,6 +301,9 @@ func DownloadModel(input string, opts Options) (*Result, error) {
 	}
 	if v, ok := stats["images"].(int); ok {
 		res.ImageCount = v
+	}
+	if v, ok := stats["animations"].(int); ok {
+		res.AnimationCount = v
 	}
 	return res, nil
 }

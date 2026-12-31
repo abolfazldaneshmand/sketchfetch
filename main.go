@@ -79,10 +79,10 @@ func printBanner() {
 	}
 	fmt.Println()
 	if useColor {
-		fmt.Printf("\x1b[38;5;51m%s\x1b[0m\n", center("S K E T C H F E T C H   ·   v 1 . 0", width))
+		fmt.Printf("\x1b[38;5;51m%s\x1b[0m\n", center("S K E T C H F E T C H   ·   v 1 . 3", width))
 		fmt.Printf("\x1b[38;5;207m%s\x1b[0m\n", center("Sketchfab   =>   GLB (PBR)", width))
 	} else {
-		fmt.Println(center("S K E T C H F E T C H   ·   v 1 . 0", width))
+		fmt.Println(center("S K E T C H F E T C H   ·   v 1 . 3", width))
 		fmt.Println(center("Sketchfab   =>   GLB (PBR)", width))
 	}
 	fmt.Println()
@@ -150,6 +150,9 @@ func run(input string, opts sketchfab.Options, quiet bool) int {
 		col(cYellow, "Skipped =>"), res.SkippedCount,
 		col(cYellow, "Textures =>"), res.TextureCount,
 		col(cYellow, "Images embedded =>"), res.ImageCount)
+	if res.AnimationCount > 0 {
+		fmt.Printf("  %s %d\n", col(cYellow, "Animations   =>"), res.AnimationCount)
+	}
 	if opts.KeepRaw {
 		fmt.Printf("  %s %s\n", col(cYellow, "Raw payloads =>"), filepath.Join(res.OutDir, "raw"))
 	}
@@ -159,8 +162,8 @@ func run(input string, opts sketchfab.Options, quiet bool) int {
 	fmt.Printf("  %s %s\n", col(cYellow, "Manifest     =>"), filepath.Join(res.OutDir, "manifest.json"))
 	fmt.Println(col(cCyan, "  ══════════════════════════════════════════════════════════════"))
 
-	summary := fmt.Sprintf("model: %s\nglb: %s\nbytes: %d\nmeshes: %d\nskipped: %d\ntextures: %d\nembedded images: %d\n",
-		res.Name, res.GLBPath, res.Bytes, res.MeshCount, res.SkippedCount, res.TextureCount, res.ImageCount)
+	summary := fmt.Sprintf("model: %s\nglb: %s\nbytes: %d\nmeshes: %d\nskipped: %d\ntextures: %d\nembedded images: %d\nanimations: %d\n",
+		res.Name, res.GLBPath, res.Bytes, res.MeshCount, res.SkippedCount, res.TextureCount, res.ImageCount, res.AnimationCount)
 	logPath := strings.TrimSuffix(res.GLBPath, filepath.Ext(res.GLBPath)) + ".log"
 	if werr := os.WriteFile(logPath, []byte(strings.Join(logLines, "\n")+"\n\n"+summary), 0o644); werr != nil {
 		fmt.Fprintf(os.Stderr, "log write warning: %v\n", werr)

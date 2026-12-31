@@ -617,6 +617,27 @@ type GAttr struct {
 	Count    int
 }
 
+type SkinData struct {
+	Skeleton    *Skeleton
+	Joints      []uint16
+	Weights     []float32
+	VertexCount int
+}
+
+type PoseNode struct {
+	Name            string
+	Aliases         []string
+	Translation     [3]float64
+	Rotation        [4]float64
+	Scale           [3]float64
+	ParentPlacement Mat4
+	Axis            [9]float64
+	Parent          *PoseNode
+	ChildrenPoses   []*PoseNode
+	GLTFNode        int
+	ContainerNode   int
+}
+
 type ProcessedGeometry struct {
 	Name         string
 	Mode         string
@@ -627,6 +648,8 @@ type ProcessedGeometry struct {
 	StateSet     string
 	TextureFiles []string
 	UVUnits      []int
+	Skin         *SkinData
+	Pose         *PoseNode
 }
 
 func (g *ProcessedGeometry) applyPlacement(m Mat4) {
@@ -1171,24 +1194,183 @@ func isWireframeGeom(geom map[string]any) bool {
 }
 
 type geometryCollector struct {
-	polyBin []byte
-	wireBin []byte
-	axis    [9]float64
-	axisPtr map[string]any
-	seen    map[int]bool
-	out     []*ProcessedGeometry
+	polyBin   []byte
+	wireBin   []byte
+	axis      [9]float64
+	axisPtr   map[string]any
+	seen      map[int]bool
+	out       []*ProcessedGeometry
+	skeletons []*Skeleton
+	poses     []*PoseNode
 }
 
-func (c *geometryCollector) walk(v any, depth int, acc Mat4) {
+type SceneData struct {
+	Geometries []*ProcessedGeometry
+	Skeletons  []*Skeleton
+	Poses      []*PoseNode
+	Doc        map[string]any
+}
+
+func containsSkeletonOrRig(v any) bool {
+	switch x := v.(type) {
+	case []any:
+		for _, item := range x {
+			if containsSkeletonOrRig(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		if _, ok := x["osgAnimation.Skeleton"]; ok {
+			return true
+		}
+		if _, ok := x["osgAnimation.RigGeometry"]; ok {
+			return true
+		}
+		for _, val := range x {
+			if containsSkeletonOrRig(val) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func animatedMatrixNode(x map[string]any) (string, bool) {
+	cbs := asSlice(x["UpdateCallbacks"])
+	for _, cbAny := range cbs {
+		cb := asMap(cbAny)
+		if cb == nil {
+			continue
+		}
+		if umt := asMap(cb["osgAnimation.UpdateMatrixTransform"]); umt != nil {
+			return asString(umt["Name"]), true
+		}
+	}
+	return "", false
+}
+
+func (c *geometryCollector) collectPoseChildren(v any, depth int, acc Mat4, parentPose *PoseNode, topPose *PoseNode) {
 	if v == nil || depth > 60 {
 		return
 	}
 	switch x := v.(type) {
 	case []any:
 		for _, item := range x {
-			c.walk(item, depth+1, acc)
+			c.collectPoseChildren(item, depth+1, acc, parentPose, topPose)
 		}
 	case map[string]any:
+		if alias, ok := animatedMatrixNode(x); ok {
+			local, _ := mat4FromSlice(x["Matrix"])
+			if local == (Mat4{}) {
+				local = identityMat4()
+			}
+			t, q, sc := decomposeMat4(local)
+			pn := &PoseNode{
+				Name:            asString(x["Name"]),
+				Aliases:         []string{alias},
+				Translation:     t,
+				Rotation:        q,
+				Scale:           sc,
+				ParentPlacement: mat4Multiply(acc, mat4Inverse(local)),
+				Axis:            c.axis,
+				Parent:          parentPose,
+			}
+			if pn.Name == "" {
+				pn.Name = alias
+			}
+			c.poses = append(c.poses, pn)
+			if parentPose != nil {
+				parentPose.ChildrenPoses = append(parentPose.ChildrenPoses, pn)
+			}
+			c.collectPoseChildren(x["Children"], depth+1, identityMat4(), pn, pn)
+			return
+		}
+		if rig := asMap(x["osgAnimation.RigGeometry"]); rig != nil {
+			return
+		}
+		if g := asMap(x["osg.Geometry"]); g != nil {
+			c.acceptPoseGeometry(g, acc, topPose)
+		}
+		for _, val := range x {
+			acc2 := acc
+			if vm := asMap(val); vm != nil {
+				if mat, ok := mat4FromSlice(vm["Matrix"]); ok {
+					acc2 = mat4Multiply(acc, mat)
+				}
+			}
+			c.collectPoseChildren(val, depth+1, acc2, parentPose, topPose)
+		}
+	}
+}
+
+func (c *geometryCollector) acceptPoseGeometry(geom map[string]any, local Mat4, pose *PoseNode) {
+	if geom == nil || isWireframeGeom(geom) {
+		return
+	}
+	if uidv, ok := geom["UniqueID"]; ok {
+		if uid, ok2 := asInt(uidv); ok2 {
+			if c.seen[uid] {
+				return
+			}
+			c.seen[uid] = true
+		}
+	}
+	res, err := processGeometry(geom, c.polyBin, c.wireBin, c.axis, local, true)
+	if err != nil {
+		return
+	}
+	if (len(res.Indices) > 0 || res.Mode == "POINTS") && res.Attributes["POSITION"] != nil {
+		res.Pose = pose
+		c.out = append(c.out, res)
+	}
+}
+
+func (c *geometryCollector) walk(v any, depth int, acc Mat4, skel *Skeleton) {
+	if v == nil || depth > 60 {
+		return
+	}
+	switch x := v.(type) {
+	case []any:
+		for _, item := range x {
+			c.walk(item, depth+1, acc, skel)
+		}
+	case map[string]any:
+		if alias, ok := animatedMatrixNode(x); ok && len(asSlice(x["Children"])) > 0 && !containsSkeletonOrRig(x) {
+			local, _ := mat4FromSlice(x["Matrix"])
+			if local == (Mat4{}) {
+				local = identityMat4()
+			}
+			t, q, sc := decomposeMat4(local)
+			pn := &PoseNode{
+				Name:            asString(x["Name"]),
+				Aliases:         []string{alias},
+				Translation:     t,
+				Rotation:        q,
+				Scale:           sc,
+				ParentPlacement: mat4Multiply(acc, mat4Inverse(local)),
+				Axis:            c.axis,
+			}
+			if pn.Name == "" {
+				pn.Name = alias
+			}
+			c.poses = append(c.poses, pn)
+			c.collectPoseChildren(x["Children"], 0, identityMat4(), pn, pn)
+			return
+		}
+		if skAny, ok := x["osgAnimation.Skeleton"]; ok {
+			if skMap := asMap(skAny); skMap != nil {
+				sk := parseSkeleton(skMap, acc)
+				sk.Axis = c.axis
+				c.skeletons = append(c.skeletons, sk)
+				skel = sk
+			}
+		}
+		if rigAny, ok := x["osgAnimation.RigGeometry"]; ok {
+			if rig := asMap(rigAny); rig != nil {
+				c.acceptRig(rig, acc, skel)
+				return
+			}
+		}
 		if g := asMap(x["osg.Geometry"]); g != nil {
 			c.accept(g, acc)
 		}
@@ -1199,7 +1381,7 @@ func (c *geometryCollector) walk(v any, depth int, acc Mat4) {
 					acc2 = mat4Multiply(acc, mat)
 				}
 			}
-			c.walk(val, depth+1, acc2)
+			c.walk(val, depth+1, acc2, skel)
 		}
 	}
 }
@@ -1225,8 +1407,132 @@ func (c *geometryCollector) accept(geom map[string]any, acc Mat4) {
 	}
 }
 
-// CollectGeometries flattens every drawable mesh in the osgjs scene.
-func CollectGeometries(doc map[string]any, polyBin, wireBin []byte, axis [9]float64, axisNode map[string]any) ([]*ProcessedGeometry, error) {
+func (c *geometryCollector) acceptRig(rig map[string]any, acc Mat4, skel *Skeleton) {
+	if rig == nil || skel == nil {
+		return
+	}
+	srcWrap := asMap(rig["SourceGeometry"])
+	if srcWrap == nil {
+		return
+	}
+	src := asMap(srcWrap["osg.Geometry"])
+	if src == nil {
+		return
+	}
+	if uidv, ok := src["UniqueID"]; ok {
+		if uid, ok2 := asInt(uidv); ok2 {
+			if c.seen[uid] {
+				return
+			}
+			c.seen[uid] = true
+		}
+	}
+	res, err := processGeometry(src, c.polyBin, c.wireBin, c.axis, identityMat4(), true)
+	if err != nil {
+		return
+	}
+	if (len(res.Indices) == 0 && res.Mode != "POINTS") || res.Attributes["POSITION"] == nil {
+		return
+	}
+	verts := res.Attributes["POSITION"].Count
+	if verts == 0 {
+		verts = len(res.Attributes["POSITION"].Data) / res.Attributes["POSITION"].ItemSize
+	}
+	vb := asMap(rig["VertexAttributeList"])
+	bonesAttr := asMap(vb["Bones"])
+	weightsAttr := asMap(vb["Weights"])
+	if bonesAttr == nil || weightsAttr == nil {
+		return
+	}
+	boneArr := asMap(bonesAttr["Array"])
+	weightArr := asMap(weightsAttr["Array"])
+	if boneArr == nil || weightArr == nil {
+		return
+	}
+	boneType := firstKey(boneArr)
+	weightType := firstKey(weightArr)
+	boneItemSize := 4
+	if n, ok := asInt(bonesAttr["ItemSize"]); ok && n > 0 {
+		boneItemSize = n
+	}
+	weightItemSize := 4
+	if n, ok := asInt(weightsAttr["ItemSize"]); ok && n > 0 {
+		weightItemSize = n
+	}
+	boneIA, err := readAttrArray(c.polyBin, asMap(boneArr[boneType]), boneType, boneItemSize)
+	if err != nil {
+		return
+	}
+	weightIA, err := readAttrArray(c.polyBin, asMap(weightArr[weightType]), weightType, weightItemSize)
+	if err != nil {
+		return
+	}
+	boneVals := boneIA.asInts()
+	weightVals := weightIA.asFloats()
+	count := verts
+	if len(boneVals)/boneItemSize < count {
+		count = len(boneVals) / boneItemSize
+	}
+	if len(weightVals)/weightItemSize < count {
+		count = len(weightVals) / weightItemSize
+	}
+	if count == 0 {
+		return
+	}
+	boneMap := asMap(rig["BoneMap"])
+	rev := map[int]string{}
+	for name, iv := range boneMap {
+		if idx, ok := asInt(iv); ok {
+			rev[idx] = name
+		}
+	}
+	joints := make([]uint16, count*4)
+	weights := make([]float32, count*4)
+	for i := 0; i < count; i++ {
+		sum := float32(0)
+		for j := 0; j < 4; j++ {
+			rawIdx := 0
+			if i*boneItemSize+j < len(boneVals) {
+				rawIdx = int(boneVals[i*boneItemSize+j])
+			}
+			if boneItemSize > 4 {
+				rawIdx = int(boneVals[i*boneItemSize+j])
+			}
+			joint := uint16(0)
+			if name, ok := rev[rawIdx]; ok {
+				if ji, ok2 := skel.BoneByName[name]; ok2 {
+					joint = uint16(ji)
+				}
+			}
+			w := float32(0)
+			if weightItemSize == 4 && i*weightItemSize+j < len(weightVals) {
+				w = weightVals[i*weightItemSize+j]
+			} else if weightItemSize == 1 {
+				w = weightVals[i]
+			}
+			if w < 0 || math.IsNaN(float64(w)) {
+				w = 0
+			}
+			joints[i*4+j] = joint
+			weights[i*4+j] = w
+			sum += w
+		}
+		if sum <= 0 {
+			joints[i*4] = 0
+			weights[i*4] = 1
+			weights[i*4+1], weights[i*4+2], weights[i*4+3] = 0, 0, 0
+		} else if math.Abs(float64(sum)-1) > 1e-4 {
+			for j := 0; j < 4; j++ {
+				weights[i*4+j] /= sum
+			}
+		}
+	}
+	res.Skin = &SkinData{Skeleton: skel, Joints: joints, Weights: weights, VertexCount: count}
+	c.out = append(c.out, res)
+}
+
+// CollectSceneData flattens drawable meshes, skeletons and rigs from the scene.
+func CollectSceneData(doc map[string]any, polyBin, wireBin []byte, axis [9]float64, axisNode map[string]any) (*SceneData, error) {
 	uidMap := map[int]map[string]any{}
 	buildUIDMap(doc, uidMap)
 	resolved := resolveRefs(doc, uidMap)
@@ -1241,9 +1547,18 @@ func CollectGeometries(doc map[string]any, polyBin, wireBin []byte, axis [9]floa
 		axisPtr: axisNode,
 		seen:    map[int]bool{},
 	}
-	c.walk(doc2, 0, identityMat4())
+	c.walk(doc2, 0, identityMat4(), nil)
 	if len(c.out) == 0 {
 		return nil, errors.New("no triangle geometries found in osgjs")
 	}
-	return c.out, nil
+	return &SceneData{Geometries: c.out, Skeletons: c.skeletons, Poses: c.poses, Doc: doc2}, nil
+}
+
+// CollectGeometries flattens every drawable mesh in the osgjs scene.
+func CollectGeometries(doc map[string]any, polyBin, wireBin []byte, axis [9]float64, axisNode map[string]any) ([]*ProcessedGeometry, error) {
+	sd, err := CollectSceneData(doc, polyBin, wireBin, axis, axisNode)
+	if err != nil {
+		return nil, err
+	}
+	return sd.Geometries, nil
 }

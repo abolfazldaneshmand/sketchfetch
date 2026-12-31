@@ -832,6 +832,81 @@ func (b *gltfBuilder) addAccessorF32(data []float32, itemSize int, wantMinMax bo
 	return len(arr)
 }
 
+func (b *gltfBuilder) addAccessorF32Anim(data []float32, itemSize int, wantMinMax bool) int {
+	buf := make([]byte, len(data)*4)
+	for i, v := range data {
+		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
+	}
+	bv := b.addBufferView(buf, 0, 0)
+	count := len(data) / itemSize
+	types := map[int]string{1: "SCALAR", 2: "VEC2", 3: "VEC3", 4: "VEC4"}
+	acc := map[string]any{
+		"bufferView":    bv,
+		"componentType": 5126,
+		"count":         count,
+		"type":          types[itemSize],
+	}
+	if wantMinMax {
+		mins := make([]float64, itemSize)
+		maxs := make([]float64, itemSize)
+		for j := 0; j < itemSize; j++ {
+			mins[j] = math.Inf(1)
+			maxs[j] = math.Inf(-1)
+		}
+		for i := 0; i < count; i++ {
+			for j := 0; j < itemSize; j++ {
+				v := float64(data[i*itemSize+j])
+				if v < mins[j] {
+					mins[j] = v
+				}
+				if v > maxs[j] {
+					maxs[j] = v
+				}
+			}
+		}
+		acc["min"] = mins
+		acc["max"] = maxs
+	}
+	arr := b.json["accessors"].([]any)
+	b.json["accessors"] = append(arr, acc)
+	return len(arr)
+}
+
+func (b *gltfBuilder) addAccessorU16(data []uint16, itemSize int) int {
+	buf := make([]byte, len(data)*2)
+	for i, v := range data {
+		binary.LittleEndian.PutUint16(buf[i*2:], v)
+	}
+	bv := b.addBufferView(buf, 34962, 0)
+	types := map[int]string{1: "SCALAR", 2: "VEC2", 3: "VEC3", 4: "VEC4"}
+	acc := map[string]any{
+		"bufferView":    bv,
+		"componentType": 5123,
+		"count":         len(data) / itemSize,
+		"type":          types[itemSize],
+	}
+	arr := b.json["accessors"].([]any)
+	b.json["accessors"] = append(arr, acc)
+	return len(arr)
+}
+
+func (b *gltfBuilder) addAccessorMat4(data []float32) int {
+	buf := make([]byte, len(data)*4)
+	for i, v := range data {
+		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
+	}
+	bv := b.addBufferView(buf, 0, 0)
+	acc := map[string]any{
+		"bufferView":    bv,
+		"componentType": 5126,
+		"count":         len(data) / 16,
+		"type":          "MAT4",
+	}
+	arr := b.json["accessors"].([]any)
+	b.json["accessors"] = append(arr, acc)
+	return len(arr)
+}
+
 func (b *gltfBuilder) addAccessorU32(data []uint32) int {
 	buf := make([]byte, len(data)*4)
 	for i, v := range data {
@@ -1016,6 +1091,11 @@ func wrapFor(mat *ResolvedMaterial, role string) *WrapMode {
 
 // BuildGLB converts processed geometries and materials into an embedded GLB.
 func BuildGLB(geoms []*ProcessedGeometry, mats []*ResolvedMaterial, textures []*DownloadedTexture) ([]byte, map[string]any, error) {
+	return BuildGLBScene(geoms, mats, textures, nil, nil, nil)
+}
+
+// BuildGLBScene exports meshes together with skeleton skins and animation clips.
+func BuildGLBScene(geoms []*ProcessedGeometry, mats []*ResolvedMaterial, textures []*DownloadedTexture, skeletons []*Skeleton, poses []*PoseNode, clips []*AnimationClip) ([]byte, map[string]any, error) {
 	b := &gltfBuilder{
 		json: map[string]any{
 			"asset":       map[string]any{"version": "2.0", "generator": "pengu-sketchfetch"},
@@ -1037,12 +1117,157 @@ func BuildGLB(geoms []*ProcessedGeometry, mats []*ResolvedMaterial, textures []*
 		texByName:  map[string]*DownloadedTexture{},
 		extensions: map[string]bool{},
 	}
+	boneNodeByName := map[string]int{}
+	poseNodeByName := map[string]int{}
+	for _, sk := range skeletons {
+		sk.NodeByName = map[string]int{}
+		for _, b := range sk.Bones {
+			b.NodeIndex = -1
+		}
+	}
+	// Create animated object transform nodes.
+	for _, pn := range poses {
+		if pn.Parent != nil {
+			continue
+		}
+		container := map[string]any{
+			"name":     "AnimatedGroup",
+			"matrix":   mat4ToSlice(mat4Multiply(mat4FromAxis(pn.Axis), pn.ParentPlacement)),
+			"children": []any{},
+		}
+		nodes := b.json["nodes"].([]any)
+		b.json["nodes"] = append(nodes, container)
+		pn.ContainerNode = len(nodes)
+		poseNode := map[string]any{
+			"name":        pn.Name,
+			"translation": []float64{pn.Translation[0], pn.Translation[1], pn.Translation[2]},
+			"rotation":    []float64{pn.Rotation[0], pn.Rotation[1], pn.Rotation[2], pn.Rotation[3]},
+			"scale":       []float64{pn.Scale[0], pn.Scale[1], pn.Scale[2]},
+			"children":    []any{},
+		}
+		nodes = b.json["nodes"].([]any)
+		b.json["nodes"] = append(nodes, poseNode)
+		pn.GLTFNode = len(nodes)
+		b.json["nodes"].([]any)[pn.ContainerNode].(map[string]any)["children"] = []any{pn.GLTFNode}
+		poseNodeByName[pn.Name] = pn.GLTFNode
+		for _, alias := range pn.Aliases {
+			if alias != "" {
+				poseNodeByName[alias] = pn.GLTFNode
+			}
+		}
+	}
+	for _, pn := range poses {
+		if pn.Parent == nil {
+			continue
+		}
+		parentNode := b.json["nodes"].([]any)[pn.Parent.GLTFNode].(map[string]any)
+		container := map[string]any{
+			"name":     "AnimatedGroup",
+			"matrix":   mat4ToSlice(pn.ParentPlacement),
+			"children": []any{},
+		}
+		nodes := b.json["nodes"].([]any)
+		b.json["nodes"] = append(nodes, container)
+		pn.ContainerNode = len(nodes)
+		parentNode["children"] = append(parentNode["children"].([]any), pn.ContainerNode)
+		poseNode := map[string]any{
+			"name":        pn.Name,
+			"translation": []float64{pn.Translation[0], pn.Translation[1], pn.Translation[2]},
+			"rotation":    []float64{pn.Rotation[0], pn.Rotation[1], pn.Rotation[2], pn.Rotation[3]},
+			"scale":       []float64{pn.Scale[0], pn.Scale[1], pn.Scale[2]},
+			"children":    []any{},
+		}
+		nodes = b.json["nodes"].([]any)
+		b.json["nodes"] = append(nodes, poseNode)
+		pn.GLTFNode = len(nodes)
+		b.json["nodes"].([]any)[pn.ContainerNode].(map[string]any)["children"] = []any{pn.GLTFNode}
+		poseNodeByName[pn.Name] = pn.GLTFNode
+		for _, alias := range pn.Aliases {
+			if alias != "" {
+				poseNodeByName[alias] = pn.GLTFNode
+			}
+		}
+	}
 	for _, t := range textures {
 		b.texByName[strings.ToLower(t.Name)] = t
 	}
+	// Create a container, skeleton node and joint nodes for every skeleton.
+	for _, sk := range skeletons {
+		P := mat4Multiply(mat4FromAxis(sk.Axis), sk.Placement)
+		containerNode := map[string]any{
+			"name":     "SkinnedModel",
+			"matrix":   mat4ToSlice(P),
+			"children": []any{},
+		}
+		nodes := b.json["nodes"].([]any)
+		b.json["nodes"] = append(nodes, containerNode)
+		sk.ContainerNode = len(nodes)
+		rootNode := map[string]any{
+			"name":     "Skeleton",
+			"matrix":   mat4ToSlice(sk.CInv),
+			"children": []any{},
+		}
+		nodes = b.json["nodes"].([]any)
+		b.json["nodes"] = append(nodes, rootNode)
+		sk.RootNode = len(nodes)
+		containerNode["children"] = []any{sk.RootNode}
+		for _, bone := range sk.Bones {
+			bn := map[string]any{
+				"name":        bone.Name,
+				"translation": []float64{bone.Translation[0], bone.Translation[1], bone.Translation[2]},
+				"rotation":    []float64{bone.Rotation[0], bone.Rotation[1], bone.Rotation[2], bone.Rotation[3]},
+				"scale":       []float64{bone.Scale[0], bone.Scale[1], bone.Scale[2]},
+				"children":    []any{},
+			}
+			nodes = b.json["nodes"].([]any)
+			b.json["nodes"] = append(nodes, bn)
+			bone.NodeIndex = len(nodes)
+			sk.NodeByName[bone.Name] = bone.NodeIndex
+			boneNodeByName[bone.Name] = bone.NodeIndex
+		}
+		for alias, bi := range sk.BoneByName {
+			if bi >= 0 && bi < len(sk.Bones) {
+				boneNodeByName[alias] = sk.Bones[bi].NodeIndex
+			}
+		}
+		rootChildren := b.json["nodes"].([]any)[sk.RootNode].(map[string]any)["children"].([]any)
+		for i, bone := range sk.Bones {
+			if bone.Parent >= 0 {
+				pn := b.json["nodes"].([]any)[sk.Bones[bone.Parent].NodeIndex].(map[string]any)
+				pn["children"] = append(pn["children"].([]any), bone.NodeIndex)
+			} else {
+				rootChildren = append(rootChildren, bone.NodeIndex)
+			}
+			_ = i
+		}
+		b.json["nodes"].([]any)[sk.RootNode].(map[string]any)["children"] = rootChildren
+		// Build the shared skin for this skeleton.
+		joints := make([]any, 0, len(sk.Bones))
+		ibm := make([]float32, 0, len(sk.Bones)*16)
+		for _, bone := range sk.Bones {
+			joints = append(joints, bone.NodeIndex)
+			for _, v := range bone.IBM {
+				ibm = append(ibm, float32(v))
+			}
+		}
+		ibmAcc := b.addAccessorMat4(ibm)
+		skins := []any{}
+		if existing, ok := b.json["skins"].([]any); ok {
+			skins = existing
+		}
+		skins = append(skins, map[string]any{
+			"joints":              joints,
+			"inverseBindMatrices": ibmAcc,
+			"skeleton":            sk.RootNode,
+		})
+		b.json["skins"] = skins
+		sk.SkinIndex = len(skins) - 1
+	}
+
 	meshCount := 0
 	skipped := 0
 	sceneNodes := []any{}
+	seenSkinnedContainers := map[int]bool{}
 	for gi, g := range geoms {
 		var mat *ResolvedMaterial
 		if gi < len(mats) {
@@ -1080,6 +1305,10 @@ func BuildGLB(geoms []*ProcessedGeometry, mats []*ResolvedMaterial, textures []*
 				attrs[k] = uvAccs[u]
 			}
 		}
+		if g.Skin != nil && g.Skin.Skeleton != nil {
+			attrs["JOINTS_0"] = b.addAccessorU16(g.Skin.Joints, 4)
+			attrs["WEIGHTS_0"] = b.addAccessorF32(g.Skin.Weights, 4, false)
+		}
 		var idxAcc int
 		if len(g.Indices) > 0 {
 			idxAcc = b.addAccessorU32(g.Indices)
@@ -1101,14 +1330,90 @@ func BuildGLB(geoms []*ProcessedGeometry, mats []*ResolvedMaterial, textures []*
 			"primitives": []any{prim},
 		})
 		nodeIdx := len(b.json["nodes"].([]any))
-		b.json["nodes"] = append(b.json["nodes"].([]any), map[string]any{
+		nodeObj := map[string]any{
 			"name": g.Name,
 			"mesh": meshIdx,
-		})
-		sceneNodes = append(sceneNodes, nodeIdx)
+		}
+		if g.Skin != nil && g.Skin.Skeleton != nil {
+			sk := g.Skin.Skeleton
+			nodeObj["skin"] = sk.SkinIndex
+			b.json["nodes"] = append(b.json["nodes"].([]any), nodeObj)
+			cc := b.json["nodes"].([]any)[sk.ContainerNode].(map[string]any)
+			cc["children"] = append(cc["children"].([]any), nodeIdx)
+			if !seenSkinnedContainers[sk.ContainerNode] {
+				seenSkinnedContainers[sk.ContainerNode] = true
+				sceneNodes = append(sceneNodes, sk.ContainerNode)
+			}
+		} else if g.Pose != nil {
+			b.json["nodes"] = append(b.json["nodes"].([]any), nodeObj)
+			pnode := b.json["nodes"].([]any)[g.Pose.GLTFNode].(map[string]any)
+			pnode["children"] = append(pnode["children"].([]any), nodeIdx)
+			if !seenSkinnedContainers[g.Pose.ContainerNode] {
+				seenSkinnedContainers[g.Pose.ContainerNode] = true
+				sceneNodes = append(sceneNodes, g.Pose.ContainerNode)
+			}
+		} else {
+			b.json["nodes"] = append(b.json["nodes"].([]any), nodeObj)
+			sceneNodes = append(sceneNodes, nodeIdx)
+		}
 		meshCount++
 	}
 	b.json["scenes"] = []any{map[string]any{"nodes": sceneNodes}}
+	// Encode animation clips targeting the joint nodes above.
+	if len(clips) > 0 {
+		var glAnims []any
+		for _, clip := range clips {
+			var samplers []any
+			var channels []any
+			for _, ch := range clip.Channels {
+				nodeIdx, ok := boneNodeByName[ch.BoneName]
+				if !ok {
+					nodeIdx, ok = poseNodeByName[ch.BoneName]
+				}
+				if !ok {
+					continue
+				}
+				inAcc := b.addAccessorF32Anim(ch.Times, 1, true)
+				vals := ch.Values
+				if ch.Path == "rotation" {
+					vals = append([]float32(nil), vals...)
+					for i := 0; i+3 < len(vals); i += 4 {
+						l := math.Sqrt(float64(vals[i]*vals[i] + vals[i+1]*vals[i+1] + vals[i+2]*vals[i+2] + vals[i+3]*vals[i+3]))
+						if l > 1e-8 {
+							vals[i] = float32(float64(vals[i]) / l)
+							vals[i+1] = float32(float64(vals[i+1]) / l)
+							vals[i+2] = float32(float64(vals[i+2]) / l)
+							vals[i+3] = float32(float64(vals[i+3]) / l)
+						}
+					}
+				}
+				outAcc := b.addAccessorF32Anim(vals, ch.ItemSize, false)
+				samplerIdx := len(samplers)
+				samplers = append(samplers, map[string]any{
+					"input":         inAcc,
+					"output":        outAcc,
+					"interpolation": "LINEAR",
+				})
+				channels = append(channels, map[string]any{
+					"sampler": samplerIdx,
+					"target": map[string]any{
+						"node": nodeIdx,
+						"path": ch.Path,
+					},
+				})
+			}
+			if len(channels) > 0 {
+				glAnims = append(glAnims, map[string]any{
+					"name":     clip.Name,
+					"samplers": samplers,
+					"channels": channels,
+				})
+			}
+		}
+		if len(glAnims) > 0 {
+			b.json["animations"] = glAnims
+		}
+	}
 	if len(b.extensions) > 0 {
 		var used []string
 		for k := range b.extensions {
@@ -1121,12 +1426,17 @@ func BuildGLB(geoms []*ProcessedGeometry, mats []*ResolvedMaterial, textures []*
 		return nil, nil, errors.New("GLB has zero meshes")
 	}
 	glb := packGLB(b.json, b.bin.Bytes())
+	animCount := 0
+	if a, ok := b.json["animations"].([]any); ok {
+		animCount = len(a)
+	}
 	stats := map[string]any{
-		"meshes":    meshCount,
-		"skipped":   skipped,
-		"images":    len(b.json["images"].([]any)),
-		"materials": len(b.json["materials"].([]any)),
-		"bytes":     len(glb),
+		"meshes":     meshCount,
+		"skipped":    skipped,
+		"images":     len(b.json["images"].([]any)),
+		"materials":  len(b.json["materials"].([]any)),
+		"animations": animCount,
+		"bytes":      len(glb),
 	}
 	return glb, stats, nil
 }
@@ -1156,5 +1466,11 @@ func packGLB(jsonObj map[string]any, bin []byte) []byte {
 	binary.LittleEndian.PutUint32(out[o+4:], 0x004e4942)
 	o += 8
 	copy(out[o:], binPadded)
+	return out
+}
+
+func mat4ToSlice(m Mat4) []float64 {
+	out := make([]float64, 16)
+	copy(out, m[:])
 	return out
 }
